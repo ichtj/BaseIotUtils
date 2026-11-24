@@ -53,14 +53,11 @@ nginx -p "/data/user/0/你的包名/files/custom nginx/" -c "custom nginx.conf" 
 
 ## 文件与打包
 
-- `app/libs/arm64-v8a/libnginx.so`
-- `app/libs/armeabi-v7a/libnginx.so`
-- `app/libs/nginx-build-info.json`：版本及 SHA-256。
-- `src/main/assets/nginx/conf/`：默认配置和 MIME 表。
-- `src/main/assets/nginx/licenses/`：Nginx、OpenSSL、PCRE2 许可证。
+页面通过 `implementation project(':nginx')` 调用独立的 [Nginx Android Library](README.md)。
+两份 ARM 原生产物、版本清单、默认配置和许可证都由库管理，不需要复制到 app。
 
 产物为 PIE 可执行程序，不能通过 `System.loadLibrary()` 加载。
-`app/build.gradle` 将 `libs` 纳入 jniLibs，启用安装时解压，并保留 Nginx 原始文件。
+`app/build.gradle` 启用安装时解压，并保留库提供的 Nginx 原始文件。
 运行时从 `applicationInfo.nativeLibraryDir` 执行，不复制二进制到可写数据目录。
 每次页面会话使用独立的私有配置、PID、测试页和日志目录；正常释放时清理本会话文件。
 自定义 `-p` 指向的目录由用户管理，不自动删除。

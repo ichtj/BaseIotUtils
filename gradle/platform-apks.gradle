@@ -1,0 +1,105 @@
+// Apply to an Android application module: apply from: rootProject.file('gradle/platform-apks.gradle')
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.KeyStore
+import org.gradle.api.tasks.*
+
+abstract class PlatformApkBatch extends DefaultTask {
+    @InputDirectory abstract DirectoryProperty getPackagedApks()
+    @InputFile abstract RegularFileProperty getKeystoreFile()
+    @Input abstract Property<String> getKeystoreType()
+    @Input abstract Property<String> getAppId()
+    @Internal abstract Property<String> getStorePass()
+    @Internal abstract Property<String> getKeyPass()
+    @Internal abstract Property<Object> getArtifactsLoader()
+    @OutputDirectory abstract DirectoryProperty getBatchDirectory()
+
+    @TaskAction void signAll() {
+        def loader = artifactsLoader.get()
+        def artifacts = loader.load(packagedApks.get())
+        if (!artifacts?.elements) throw new GradleException("No packaged APKs for ${path}")
+
+        // Applied scripts have a separate classpath. Use the host Android plugin's own apksig.
+        def cl = loader.class.classLoader
+        def keyBuilder = cl.loadClass('com.android.apksig.ApkSigner$SignerConfig$Builder')
+        def signerBuilder = cl.loadClass('com.android.apksig.ApkSigner$Builder')
+        def verifierBuilder = cl.loadClass('com.android.apksig.ApkVerifier$Builder')
+        def store = KeyStore.getInstance(keystoreType.get())
+        keystoreFile.get().asFile.withInputStream { store.load(it, storePass.get().toCharArray()) }
+        def aliases = store.aliases().toList().findAll { store.entryInstanceOf(it, KeyStore.PrivateKeyEntry) }.sort()
+        if (!aliases) throw new GradleException("No private keys in ${keystoreFile.get().asFile.name}")
+
+        def staged = [:]
+        try {
+            aliases.each { alias ->
+                try {
+                    def key = store.getKey(alias, keyPass.get().toCharArray())
+                    def certs = store.getCertificateChain(alias).toList()
+                    def signer = keyBuilder.newInstance('CERT', key, certs).build()
+                    def suffix = URLEncoder.encode(alias, 'UTF-8').replace('*', '%2A')
+                    artifacts.elements.each { element ->
+                        def input = new File(element.outputFile)
+                        def name = "${input.name - ~/\.apk$/}_${suffix}.apk".toString()
+                        if (staged.containsKey(name)) throw new GradleException("Duplicate output: ${name}")
+                        def output = new File(temporaryDir, name)
+                        staged[name] = output
+                        signerBuilder.newInstance([signer] as Object).setInputApk(input).setOutputApk(output)
+                                .setOtherSignersSignaturesPreserved(false)
+                                .setV1SigningEnabled(true).setV2SigningEnabled(true)
+                                .setV3SigningEnabled(false).setV4SigningEnabled(false).build().sign()
+                        def result = verifierBuilder.newInstance(output).build().verify()
+                        // The verifier checks schemes applicable to the APK's own minSdk.
+                        if (!result.verified || result.signerCertificates != [certs.first()]) {
+                            throw new GradleException("Signature or certificate mismatch: ${name}: ${result.errors}")
+                        }
+                    }
+                } catch (Exception e) {
+                    throw new GradleException("Failed to sign or verify with alias '${alias}' in ${path}", e)
+                }
+            }
+            def dest = batchDirectory.get().asFile
+            Files.createDirectories(dest.toPath())
+            // Only prune direct children listed by this app's last successful batch.
+            def index = new File(dest, ".platform-apks-${appId.get()}.list")
+            def previous = index.isFile() ? index.readLines('UTF-8') : []
+            staged.each { name, file ->
+                Files.copy(file.toPath(), new File(dest, name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            previous.findAll { !staged.containsKey(it) && it.endsWith('.apk') && !it.contains('/') &&
+                    !it.contains('\\') && !it.contains(':') }.each { Files.deleteIfExists(new File(dest, it).toPath()) }
+            index.setText(staged.keySet().sort().join('\n') + '\n', 'UTF-8')
+            logger.lifecycle("ichtj_platform_apks: ${staged.size()} verified APKs in ${dest}")
+        } finally {
+            staged.values().each { Files.deleteIfExists(it.toPath()) }
+        }
+    }
+}
+
+def plugin = plugins.findPlugin('com.android.application')
+if (plugin == null) throw new GradleException('Apply platform-apks.gradle after com.android.application in the app module.')
+def apkArtifact = plugin.class.classLoader.loadClass('com.android.build.api.artifact.SingleArtifact$APK').getField('INSTANCE').get(null)
+def wizard = { String key -> providers.gradleProperty("android.injected.${key}").orNull }
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def name = variant.name
+    def injectedStore = wizard('signing.store.file')
+    def signing = android.buildTypes.findByName(variant.buildType)?.signingConfig ?:
+            variant.productFlavors.collect { android.productFlavors.getByName(it.second).signingConfig }.find { it } ?:
+            android.defaultConfig.signingConfig
+    def storeFile = injectedStore ? file(injectedStore) : signing?.storeFile
+    if (!storeFile) return // Ordinary unsigned release builds remain unsigned.
+    def target = wizard('apk.location')
+    def batch = tasks.register("sign${name.capitalize()}PlatformApks", PlatformApkBatch) {
+        group = 'build'
+        description = "Sign and verify each ${name} APK with each private key."
+        packagedApks.set(variant.artifacts.get(apkArtifact))
+        artifactsLoader.set(variant.artifacts.getBuiltArtifactsLoader())
+        appId.set(variant.applicationId)
+        keystoreFile.set(storeFile)
+        keystoreType.set((injectedStore ? wizard('signing.store.type') : signing.storeType) ?: 'JKS')
+        storePass.set(injectedStore ? wizard('signing.store.password') : signing.storePassword)
+        keyPass.set(injectedStore ? wizard('signing.key.password') : signing.keyPassword)
+        if (target) batchDirectory.set(layout.projectDirectory.dir(target).dir("platform-apks/${name}"))
+        else batchDirectory.set(layout.buildDirectory.dir("outputs/platform-apks/${name}"))
+    }
+    tasks.matching { it.name == "assemble${name.capitalize()}" }.configureEach { dependsOn(batch) }
+}

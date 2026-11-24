@@ -3,6 +3,7 @@ package com.ichtj.basetools.nginx;
 import android.content.Context;
 import android.os.Build;
 import android.os.SystemClock;
+import com.ichtj.nginx.NginxController;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -35,15 +36,20 @@ public class NginxControllerTest {
     private File nativeRoot;
 
     private void prepare(int selectedPort) throws Exception {
+        prepare(selectedPort, NginxController.Access.LOCAL_ONLY);
+    }
+
+    private void prepare(int selectedPort, NginxController.Access access) throws Exception {
         assumeTrue(Build.VERSION.SDK_INT >= 30);
         port = selectedPort;
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         controller = new NginxController(context, new NginxController.Listener() {
             @Override public void onState(NginxController.State state) { }
             @Override public void onLog(String message, boolean error) { output.add(message); }
-        }, port);
+        }, port, access);
         run(NginxController.Action.PREPARE);
         assertTrue(controller.getState().feedback, controller.getState().ready);
+        assertEquals(NginxController.Status.READY, controller.getState().status);
         assertFalse("Opening a page must not start a server", controller.getState().running);
     }
 
@@ -132,9 +138,9 @@ public class NginxControllerTest {
         prepare(freePort());
         run(NginxController.Action.START);
         assertTrue(controller.getState().running);
-        controller.onHidden();
+        controller.suspend();
         awaitClosed();
-        controller.onVisible();
+        controller.resume();
         Thread.sleep(150);
         assertFalse("Returning to the page must not restart it", open());
     }
@@ -142,7 +148,7 @@ public class NginxControllerTest {
     @Test public void hidingDuringStartupCancelsTheQueuedStart() throws Exception {
         prepare(freePort());
         assertTrue(controller.execute(NginxController.Action.START));
-        controller.onHidden();
+        controller.suspend();
         awaitIdle();
         awaitClosed();
         assertFalse(controller.getState().running);
@@ -153,6 +159,7 @@ public class NginxControllerTest {
         raw("nginx -T -g 'env ICHTJ_NGINX_TEST=value;'");
         assertFalse(controller.getState().feedback, controller.getState().error);
         assertTrue(output.stream().anyMatch(line -> line.contains("# configuration file")));
+        assertTrue(output.stream().anyMatch(line -> line.contains("listen 127.0.0.1:" + port + ";")));
         raw("nginx -Z");
         assertTrue(controller.getState().error);
         assertTrue(output.stream().anyMatch(line -> line.contains("invalid option")));
@@ -183,7 +190,15 @@ public class NginxControllerTest {
         raw(command + " -g 'daemon on;'");
         assertTrue(controller.getState().feedback, controller.getState().running);
         assertTrue(open());
-        controller.onHidden();
+        controller.suspend();
         awaitClosed();
+    }
+
+    @Test public void lanModeBindsAllIpv4InterfacesOnSelectedPort() throws Exception {
+        prepare(freePort(), NginxController.Access.LAN);
+        raw("-T");
+        assertTrue(output.stream().anyMatch(line -> line.contains("listen 0.0.0.0:" + port + ";")));
+        run(NginxController.Action.START);
+        assertEquals(NginxController.Status.RUNNING, controller.getState().status);
     }
 }

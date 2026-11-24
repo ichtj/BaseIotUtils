@@ -1,4 +1,4 @@
-package com.ichtj.basetools.nginx;
+package com.ichtj.nginx;
 
 import android.annotation.TargetApi;
 import android.content.Context;
@@ -8,8 +8,6 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
-
-import com.ichtj.basetools.R;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -31,27 +29,30 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Owns one foreground-page session. No shell, root, or system-wide process killing. */
+/** Owns one asynchronous Nginx session. Listener callbacks run on the main thread. */
 public final class NginxController {
     private static final String TAG = "ichtj_nginx_controller";
     private static final int LOG_LIMIT = 32 * 1024;
     public static final int PORT = 8080;
 
+    public enum Access { LOCAL_ONLY, LAN }
+    public enum Status { PREPARING, READY, STARTING, RUNNING, STOPPING, UNAVAILABLE, NATIVE_FOREGROUND, NATIVE_BACKGROUND }
+
     public enum Action {
-        PREPARE(R.string.nginx_preparing), START(R.string.nginx_start),
-        STOP(R.string.nginx_stop), RELOAD(R.string.nginx_reload),
-        CHECK(R.string.nginx_check), VERSION(R.string.nginx_version), LOGS(R.string.nginx_logs),
-        COMMAND(R.string.nginx_send);
+        PREPARE(R.string.ichtj_nginx_preparing), START(R.string.ichtj_nginx_start),
+        STOP(R.string.ichtj_nginx_stop), RELOAD(R.string.ichtj_nginx_reload),
+        CHECK(R.string.ichtj_nginx_check), VERSION(R.string.ichtj_nginx_version), LOGS(R.string.ichtj_nginx_logs),
+        COMMAND(R.string.ichtj_nginx_send);
         final int label;
         Action(int label) { this.label = label; }
     }
 
     public static final class State {
-        public final int title;
+        public final Status status;
         public final boolean ready, running, busy, error, previewReady;
         public final String feedback;
-        State(int title, boolean ready, boolean running, boolean busy, boolean error, String feedback, boolean previewReady) {
-            this.title = title;
+        State(Status status, boolean ready, boolean running, boolean busy, boolean error, String feedback, boolean previewReady) {
+            this.status = status;
             this.ready = ready;
             this.running = running;
             this.busy = busy;
@@ -75,6 +76,7 @@ public final class NginxController {
     private final File executable;
     private final String token = "ichtj_nginx_" + UUID.randomUUID().toString().replace("-", "");
     private final int port;
+    private final Access access;
     private volatile Listener listener;
     private volatile Process server;
     private volatile boolean visible = true, stopRequested, released, prepared;
@@ -83,23 +85,27 @@ public final class NginxController {
     private volatile State state;
 
     public NginxController(Context context, Listener listener) {
-        this(context, listener, PORT);
+        this(context, listener, PORT, Access.LOCAL_ONLY);
     }
 
-    NginxController(Context context, Listener listener, int port) {
+    public NginxController(Context context, Listener listener, int port, Access access) {
+        if (port < 1 || port > 65535) throw new IllegalArgumentException("Port must be 1..65535");
+        if (access == null) throw new IllegalArgumentException("Access is required");
         this.context = context.getApplicationContext();
         this.listener = listener;
         this.port = port;
+        this.access = access;
         prefix = new File(this.context.getFilesDir(), "nginx/session-" + token);
         executable = new File(this.context.getApplicationInfo().nativeLibraryDir, "libnginx.so");
-        state = new State(R.string.nginx_preparing, false, false, false, false,
-                text(R.string.nginx_ready_hint), false);
+        state = new State(Status.PREPARING, false, false, false, false,
+                text(R.string.ichtj_nginx_ready_hint), false);
     }
 
     public State getState() { return state; }
     public String getLocalUrl() { return "http://127.0.0.1:" + port + "/"; }
 
     public boolean execute(Action action) {
+        if (action == null || action == Action.COMMAND) throw new IllegalArgumentException("Use an action or executeCommand(input)");
         return execute(action, null);
     }
 
@@ -113,7 +119,7 @@ public final class NginxController {
             }
             return execute(Action.COMMAND, arguments.toArray(new String[0]));
         } catch (IllegalArgumentException error) {
-            String feedback = text(R.string.nginx_command_parse_error);
+            String feedback = text(R.string.ichtj_nginx_command_parse_error);
             log(feedback, true);
             publish(restingTitle(), feedback, true);
             return false;
@@ -123,19 +129,19 @@ public final class NginxController {
     private boolean execute(Action action, String[] nativeArguments) {
         if (released) return false;
         if (!busy.compareAndSet(false, true)) {
-            log(text(R.string.nginx_busy), true);
+            log(text(R.string.ichtj_nginx_busy), true);
             return false;
         }
         if (action == Action.START || action == Action.COMMAND) stopRequested = false;
-        publish(titleFor(action), text(R.string.nginx_executing, text(action.label)), false);
+        publish(titleFor(action), text(R.string.ichtj_nginx_executing, text(action.label)), false);
         worker.execute(() -> {
             String label = text(action.label);
-            log(text(R.string.nginx_executing, label), false);
+            log(text(R.string.ichtj_nginx_executing, label), false);
             boolean error = false;
             String feedback;
             try {
-                if (released) throw new IOException(text(R.string.nginx_detached));
-                if (action != Action.PREPARE && !prepared) throw new IOException(text(R.string.nginx_missing_binary));
+                if (released) throw new IOException(text(R.string.ichtj_nginx_detached));
+                if (action != Action.PREPARE && !prepared) throw new IOException(text(R.string.ichtj_nginx_missing_binary));
                 switch (action) {
                     case PREPARE: prepare(); break;
                     case START: startServer(); break;
@@ -146,12 +152,12 @@ public final class NginxController {
                     case LOGS: showRuntimeLogs(); break;
                     case COMMAND: nativeCommand(nativeArguments); break;
                 }
-                feedback = action == Action.PREPARE ? text(R.string.nginx_prepared)
-                        : text(R.string.nginx_completed, label);
+                feedback = action == Action.PREPARE ? text(R.string.ichtj_nginx_prepared)
+                        : text(R.string.ichtj_nginx_completed, label);
                 log(feedback, false);
             } catch (Exception exception) {
                 error = true;
-                feedback = text(R.string.nginx_operation_failed, label, message(exception));
+                feedback = text(R.string.ichtj_nginx_operation_failed, label, message(exception));
                 Log.e(TAG, feedback, exception);
                 log(feedback, true);
                 showRuntimeLogs();
@@ -163,12 +169,13 @@ public final class NginxController {
         return true;
     }
 
-    public void onVisible() {
+    public void resume() {
         visible = true;
-        publish(state.title, state.feedback, state.error);
+        publish(state.status, state.feedback, state.error);
     }
 
-    public void onHidden() {
+    /** Cancel pending startup and stop this session even if its worker is currently busy. */
+    public void suspend() {
         visible = false;
         stopRequested = true;
         if (released) return;
@@ -176,16 +183,16 @@ public final class NginxController {
         worker.execute(() -> {
             if (!active()) return;
             busy.set(true);
-            String feedback = text(R.string.nginx_auto_stop);
+            String feedback = text(R.string.ichtj_nginx_auto_stop);
             log(feedback, false);
-            publish(R.string.nginx_stopping, feedback, false);
+            publish(Status.STOPPING, feedback, false);
             boolean error = false;
             try {
                 stopServer();
-                feedback = text(R.string.nginx_completed, text(R.string.nginx_stop));
+                feedback = text(R.string.ichtj_nginx_completed, text(R.string.ichtj_nginx_stop));
             } catch (Exception exception) {
                 error = true;
-                feedback = text(R.string.nginx_operation_failed, text(R.string.nginx_stop), message(exception));
+                feedback = text(R.string.ichtj_nginx_operation_failed, text(R.string.ichtj_nginx_stop), message(exception));
                 Log.e(TAG, feedback, exception);
             } finally {
                 busy.set(false);
@@ -213,25 +220,27 @@ public final class NginxController {
     }
 
     private void prepare() throws Exception {
-        if (Build.VERSION.SDK_INT < 30) throw new IOException(text(R.string.nginx_unsupported));
-        if (!executable.isFile() || !executable.canExecute()) throw new IOException(text(R.string.nginx_missing_binary));
+        if (Build.VERSION.SDK_INT < 30) throw new IOException(text(R.string.ichtj_nginx_unsupported));
+        if (!executable.isFile() || !executable.canExecute()) throw new IOException(text(R.string.ichtj_nginx_missing_binary));
         for (String directory : new String[]{"conf", "html", "logs", "temp/client_body", "temp/proxy",
                 "temp/fastcgi", "temp/uwsgi", "temp/scgi"}) {
             File path = new File(prefix, directory);
             if (!path.isDirectory() && !path.mkdirs()) throw new IOException("mkdir: " + path);
         }
         String config = asset("nginx/conf/nginx.conf").replace("@@PORT@@", Integer.toString(port))
+                .replace("@@ADDRESS@@", access == Access.LAN ? "0.0.0.0" : "127.0.0.1")
                 .replace("@@TOKEN@@", token);
         write(new File(prefix, "conf/nginx.conf"), config);
         write(new File(prefix, "conf/mime.types"), asset("nginx/conf/mime.types"));
         write(new File(prefix, "html/index.html"), "<!doctype html><html><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<title>" + html(R.string.nginx_page_title) + "</title><style>"
+                + "<title>" + html(R.string.ichtj_nginx_page_title) + "</title><style>"
                 + "body{margin:0;background:#f4f7f9;color:#1b3540;font-family:sans-serif;padding:40px 24px}"
                 + "main{max-width:720px;margin:auto;background:white;padding:32px;border-radius:16px}"
                 + "h1{color:#008577;font-size:28px}p{line-height:1.7}footer{color:#70858e;margin-top:32px}"
-                + "</style></head><body><main><h1>" + html(R.string.nginx_page_title) + "</h1><p>"
-                + html(R.string.nginx_page_description) + "</p><footer>" + html(R.string.nginx_page_footer)
+                + "</style></head><body><main><h1>" + html(R.string.ichtj_nginx_page_title) + "</h1><p>"
+                + html(access == Access.LAN ? R.string.ichtj_nginx_page_description : R.string.ichtj_nginx_page_local_description)
+                + "</p><footer>" + html(R.string.ichtj_nginx_page_footer)
                 + "</footer></main></body></html>");
         command("-v");
         prepared = true;
@@ -239,12 +248,12 @@ public final class NginxController {
 
     @TargetApi(26)
     private void startServer() throws Exception {
-        if (active()) throw new IOException(text(R.string.nginx_already_running));
+        if (active()) throw new IOException(text(R.string.ichtj_nginx_already_running));
         launchOptions = new String[0];
-        if (!visible || stopRequested) throw new IOException(text(R.string.nginx_cancelled));
+        if (!visible || stopRequested) throw new IOException(text(R.string.ichtj_nginx_cancelled));
         command("-t");
-        if (!visible || stopRequested) throw new IOException(text(R.string.nginx_cancelled));
-        log(text(R.string.nginx_command, "libnginx.so -p <session>/ -c conf/nginx.conf"), false);
+        if (!visible || stopRequested) throw new IOException(text(R.string.ichtj_nginx_cancelled));
+        log(text(R.string.ichtj_nginx_command, "libnginx.so -p <session>/ -c conf/nginx.conf"), false);
         Process launched = builder().redirectOutput(ProcessBuilder.Redirect.appendTo(new File(prefix, "logs/launcher.log"))).start();
         server = launched;
         Thread observer = new Thread(() -> observe(launched), "ichtj_nginx_process");
@@ -252,16 +261,16 @@ public final class NginxController {
         try {
             long deadline = SystemClock.elapsedRealtime() + 8000;
             while (SystemClock.elapsedRealtime() < deadline) {
-                if (!visible || stopRequested) throw new IOException(text(R.string.nginx_cancelled));
-                if (!alive(launched)) throw new IOException(text(R.string.nginx_start_exited, launched.exitValue()));
+                if (!visible || stopRequested) throw new IOException(text(R.string.ichtj_nginx_cancelled));
+                if (!alive(launched)) throw new IOException(text(R.string.ichtj_nginx_start_exited, launched.exitValue()));
                 if (healthy()) {
                     localHealthy = true;
-                    log(text(R.string.nginx_health_ok), false);
+                    log(text(R.string.ichtj_nginx_health_ok), false);
                     return;
                 }
                 Thread.sleep(100);
             }
-            throw new IOException(text(R.string.nginx_health_timeout));
+            throw new IOException(text(R.string.ichtj_nginx_health_timeout));
         } catch (Exception failure) {
             try { stopServer(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
             if (!active()) launchOptions = new String[0];
@@ -270,13 +279,13 @@ public final class NginxController {
     }
 
     private void reload() throws Exception {
-        if (!active()) throw new IOException(text(R.string.nginx_not_running));
+        if (!active()) throw new IOException(text(R.string.ichtj_nginx_not_running));
         command(inContext("-t"));
         File errorLog = new File(prefix, "logs/error.log");
         long offset = errorLog.length();
         command(inContext("-s", "reload"));
         if (launchOptions.length > 0 || daemonSession) {
-            log(text(R.string.nginx_native_signal_sent), false);
+            log(text(R.string.ichtj_nginx_native_signal_sent), false);
             return;
         }
         long deadline = SystemClock.elapsedRealtime() + 4000;
@@ -284,12 +293,12 @@ public final class NginxController {
             String output = tail(errorLog, offset);
             if (output.contains("reconfiguring") && output.matches("(?s).*start worker process [0-9]+.*") && healthy()) {
                 log(output, false);
-                log(text(R.string.nginx_health_ok), false);
+                log(text(R.string.ichtj_nginx_health_ok), false);
                 return;
             }
             Thread.sleep(100);
         }
-        throw new IOException(text(R.string.nginx_reload_unconfirmed));
+        throw new IOException(text(R.string.ichtj_nginx_reload_unconfirmed));
     }
 
     @TargetApi(26)
@@ -299,21 +308,21 @@ public final class NginxController {
             daemonSession = false;
             localHealthy = false;
             launchOptions = new String[0];
-            log(text(R.string.nginx_native_signal_sent), false);
+            log(text(R.string.ichtj_nginx_native_signal_sent), false);
             return;
         }
         Process owned = server;
         if (!alive(owned)) { server = null; localHealthy = false; return; }
         try { command(inContext("-s", "quit")); } catch (Exception signalError) { log(message(signalError), true); }
         if (!owned.waitFor(4, TimeUnit.SECONDS)) {
-            log(text(R.string.nginx_stop_fallback), true);
+            log(text(R.string.ichtj_nginx_stop_fallback), true);
             owned.destroy(); // SIGTERM to our master; nginx terminates its workers.
             if (!owned.waitFor(2, TimeUnit.SECONDS)) {
                 owned.destroyForcibly();
-                if (!owned.waitFor(2, TimeUnit.SECONDS)) throw new IOException(text(R.string.nginx_stop_timeout));
+                if (!owned.waitFor(2, TimeUnit.SECONDS)) throw new IOException(text(R.string.ichtj_nginx_stop_timeout));
             }
         }
-        log(text(R.string.nginx_server_exit, owned.exitValue()), false);
+        log(text(R.string.ichtj_nginx_server_exit, owned.exitValue()), false);
         if (server == owned) server = null;
         localHealthy = false;
         launchOptions = new String[0];
@@ -331,18 +340,18 @@ public final class NginxController {
             }
             return;
         }
-        if (active()) throw new IOException(text(R.string.nginx_already_running));
-        if (!visible || stopRequested) throw new IOException(text(R.string.nginx_cancelled));
+        if (active()) throw new IOException(text(R.string.ichtj_nginx_already_running));
+        if (!visible || stopRequested) throw new IOException(text(R.string.ichtj_nginx_cancelled));
         launchOptions = arguments.clone();
         localHealthy = false;
-        log(text(R.string.nginx_command, "libnginx.so " + TextUtils.join(" ", arguments)), false);
+        log(text(R.string.ichtj_nginx_command, "libnginx.so " + TextUtils.join(" ", arguments)), false);
         long started = SystemClock.elapsedRealtime();
         Process launched = builder(arguments).redirectOutput(ProcessBuilder.Redirect.appendTo(new File(prefix, "logs/launcher.log"))).start();
         server = launched;
         try {
             long deadline = started + 3000;
             while (alive(launched) && SystemClock.elapsedRealtime() < deadline) {
-                if (!visible || stopRequested) throw new IOException(text(R.string.nginx_cancelled));
+                if (!visible || stopRequested) throw new IOException(text(R.string.ichtj_nginx_cancelled));
                 if (healthy()) { localHealthy = true; break; }
                 Thread.sleep(100);
             }
@@ -351,13 +360,13 @@ public final class NginxController {
             if (!alive(launched)) {
                 int exit = launched.exitValue();
                 server = null;
-                log(text(R.string.nginx_command_result, exit, SystemClock.elapsedRealtime() - started), exit != 0);
-                if (exit != 0) throw new IOException(text(R.string.nginx_command_failed, exit));
+                log(text(R.string.ichtj_nginx_command_result, exit, SystemClock.elapsedRealtime() - started), exit != 0);
+                if (exit != 0) throw new IOException(text(R.string.ichtj_nginx_command_failed, exit));
                 daemonSession = true;
-                log(text(R.string.nginx_native_background), false);
+                log(text(R.string.ichtj_nginx_native_background), false);
             } else {
                 new Thread(() -> observe(launched), "ichtj_nginx_process").start();
-                log(text(localHealthy ? R.string.nginx_health_ok : R.string.nginx_native_foreground), false);
+                log(text(localHealthy ? R.string.ichtj_nginx_health_ok : R.string.ichtj_nginx_native_foreground), false);
             }
         } catch (Exception failure) {
             try { stopServer(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
@@ -443,7 +452,7 @@ public final class NginxController {
     @TargetApi(26)
     private void command(String... args) throws Exception {
         File output = new File(prefix, "logs/command-" + System.nanoTime() + ".log");
-        log(text(R.string.nginx_command, "libnginx.so " + TextUtils.join(" ", args)), false);
+        log(text(R.string.ichtj_nginx_command, "libnginx.so " + TextUtils.join(" ", args)), false);
         long start = SystemClock.elapsedRealtime();
         Process command = builder(args).redirectOutput(output).start();
         boolean finished = command.waitFor(5, TimeUnit.SECONDS);
@@ -454,10 +463,10 @@ public final class NginxController {
         String result = tail(output, 0);
         if (!result.isEmpty()) log(result, !finished || command.exitValue() != 0);
         if (!output.delete()) Log.w(TAG, "Cannot remove command output: " + output);
-        if (!finished) throw new IOException(text(R.string.nginx_command_timeout, 5));
+        if (!finished) throw new IOException(text(R.string.ichtj_nginx_command_timeout, 5));
         int exit = command.exitValue();
-        log(text(R.string.nginx_command_result, exit, SystemClock.elapsedRealtime() - start), exit != 0);
-        if (exit != 0) throw new IOException(text(R.string.nginx_command_failed, exit));
+        log(text(R.string.ichtj_nginx_command_result, exit, SystemClock.elapsedRealtime() - start), exit != 0);
+        if (exit != 0) throw new IOException(text(R.string.ichtj_nginx_command_failed, exit));
     }
 
     private boolean healthy() {
@@ -490,7 +499,7 @@ public final class NginxController {
                 if (server != observed) return;
                 server = null;
                 localHealthy = false;
-                String feedback = text(exit == 0 ? R.string.nginx_server_exit : R.string.nginx_unexpected_exit, exit);
+                String feedback = text(exit == 0 ? R.string.ichtj_nginx_server_exit : R.string.ichtj_nginx_unexpected_exit, exit);
                 log(feedback, exit != 0);
                 showRuntimeLogs();
                 publish(restingTitle(), feedback, exit != 0);
@@ -509,11 +518,11 @@ public final class NginxController {
                 String content = tail(new File(prefix, "logs/" + name), 0);
                 if (!content.isEmpty()) {
                     found = true;
-                    log(text(R.string.nginx_log_file, name) + "\n" + content, false);
+                    log(text(R.string.ichtj_nginx_log_file, name) + "\n" + content, false);
                 }
             } catch (IOException error) { log(message(error), true); }
         }
-        if (!found) log(text(R.string.nginx_logs_empty), false);
+        if (!found) log(text(R.string.ichtj_nginx_logs_empty), false);
     }
 
     private String asset(String path) throws IOException {
@@ -552,18 +561,18 @@ public final class NginxController {
         try { process.exitValue(); return false; } catch (IllegalThreadStateException running) { return true; }
     }
 
-    private int restingTitle() {
-        if (daemonSession) return R.string.nginx_native_background_title;
-        return alive(server) ? (localHealthy ? R.string.nginx_running : R.string.nginx_native_foreground_title)
-                : prepared ? R.string.nginx_waiting : R.string.nginx_unavailable;
+    private Status restingTitle() {
+        if (daemonSession) return Status.NATIVE_BACKGROUND;
+        return alive(server) ? (localHealthy ? Status.RUNNING : Status.NATIVE_FOREGROUND)
+                : prepared ? Status.READY : Status.UNAVAILABLE;
     }
 
     private boolean active() { return daemonSession || alive(server); }
 
-    private int titleFor(Action action) {
-        if (action == Action.PREPARE) return R.string.nginx_preparing;
-        if (action == Action.START) return R.string.nginx_starting;
-        if (action == Action.STOP) return R.string.nginx_stopping;
+    private Status titleFor(Action action) {
+        if (action == Action.PREPARE) return Status.PREPARING;
+        if (action == Action.START) return Status.STARTING;
+        if (action == Action.STOP) return Status.STOPPING;
         return restingTitle();
     }
 
@@ -578,8 +587,8 @@ public final class NginxController {
         main.post(() -> { Listener current = listener; if (current != null) current.onLog(message, error); });
     }
 
-    private void publish(int title, String feedback, boolean error) {
-        State snapshot = new State(title, prepared, active(), busy.get(), error, feedback, localHealthy && active());
+    private void publish(Status status, String feedback, boolean error) {
+        State snapshot = new State(status, prepared, active(), busy.get(), error, feedback, localHealthy && active());
         state = snapshot;
         main.post(() -> { Listener current = listener; if (current != null) current.onState(snapshot); });
     }

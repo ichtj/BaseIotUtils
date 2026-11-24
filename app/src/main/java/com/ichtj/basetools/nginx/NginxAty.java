@@ -34,6 +34,7 @@ import androidx.core.content.ContextCompat;
 
 import com.ichtj.basetools.base.BaseActivity;
 import com.ichtj.basetools.R;
+import com.ichtj.nginx.NginxController;
 
 import java.net.Inet4Address;
 import java.net.HttpURLConnection;
@@ -89,7 +90,7 @@ public class NginxAty extends BaseActivity implements NginxController.Listener {
         logs = findViewById(R.id.nginxLogs);
         send = findViewById(R.id.btnExeu);
         commandInput = findViewById(R.id.etNginxCmd);
-        controller = new NginxController(this, this);
+        controller = new NginxController(this, this, NginxController.PORT, NginxController.Access.LAN);
         ((TextView) findViewById(R.id.nginxLocalAddress)).setText(
                 getString(R.string.nginx_local_address, controller.getLocalUrl()));
         bind(start, NginxController.Action.START);
@@ -136,14 +137,14 @@ public class NginxAty extends BaseActivity implements NginxController.Listener {
 
     @Override protected void onStart() {
         super.onStart();
-        controller.onVisible();
+        controller.resume();
         ui.post(addressRefresh);
     }
 
     @Override protected void onStop() {
         ui.removeCallbacks(addressRefresh);
         if (previewDialog != null) previewDialog.dismiss();
-        controller.onHidden();
+        controller.suspend();
         super.onStop();
     }
 
@@ -157,7 +158,7 @@ public class NginxAty extends BaseActivity implements NginxController.Listener {
 
     @Override public void onState(NginxController.State state) {
         if (destroyed) return;
-        status.setText(state.title);
+        status.setText(statusLabel(state.status));
         status.setTextColor(color(state.running ? R.color.nginx_success : R.color.nginx_ink));
         progress.setVisibility(state.busy ? View.VISIBLE : View.GONE);
         boolean available = state.ready && !state.busy;
@@ -173,6 +174,20 @@ public class NginxAty extends BaseActivity implements NginxController.Listener {
         findViewById(R.id.nginxLocalAddress).setVisibility(state.running && !state.previewReady ? View.GONE : View.VISIBLE);
         refreshAddresses();
         showFeedback(state.feedback, state.error);
+    }
+
+    private static int statusLabel(NginxController.Status status) {
+        switch (status) {
+            case READY: return R.string.nginx_waiting;
+            case PREPARING: return R.string.nginx_preparing;
+            case STARTING: return R.string.nginx_starting;
+            case RUNNING: return R.string.nginx_running;
+            case STOPPING: return R.string.nginx_stopping;
+            case UNAVAILABLE: return R.string.nginx_unavailable;
+            case NATIVE_FOREGROUND: return R.string.nginx_native_foreground_title;
+            case NATIVE_BACKGROUND: return R.string.nginx_native_background_title;
+            default: throw new AssertionError(status);
+        }
     }
 
     @Override public void onLog(String message, boolean error) {

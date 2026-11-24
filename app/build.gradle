@@ -1,5 +1,6 @@
 apply from: rootProject.file('gradle/app-entry.gradle')
 apply plugin: 'com.android.application'
+apply from: rootProject.file('gradle/platform-apks.gradle')
 //apply plugin: 'org.greenrobot.greendao' // apply plugin
 
 android {
@@ -121,6 +122,7 @@ afterEvaluate {
 }
 
 dependencies {
+    implementation project(':nginx')
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation 'com.blankj:utilcodex:1.31.1'
     testImplementation 'junit:junit:4.13.2'
